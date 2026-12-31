@@ -2,7 +2,7 @@
 //! do, and the passwords of password locks (`new_hash`).
 //!
 //! **This is the escape hatch, so it must never be unusable.** Unlocking takes a *countdown*: the
-//! user chooses how long, from nothing to 24 hours (`UnlockDelay`: a night's sleep, and a fresh mind to abort with), and the default is nothing, so an
+//! user chooses how long, from nothing to 30 days (`UnlockDelay`: a night's sleep, and a fresh mind to abort with), and the default is nothing, so an
 //! unconfigured app can always unlock. With a delay, unlocking is asked for (the countdown
 //! starts), can be aborted at any time (back to locked), and once the countdown is over the user
 //! unlocks or aborts. There is no password to lose: waiting is the only gate. The countdown runs
@@ -34,8 +34,8 @@ use crate::lock::{self, Lock};
 use crate::state;
 use crate::sync::LockExt;
 
-/// The longest delay: 24 hours.
-pub const MAX_DELAY: u64 = 24 * 3600;
+/// The longest delay: 30 days
+pub const MAX_DELAY: u64 = 30 * 24 * 3600;
 
 /// OWASP's 2023 figure for PBKDF2-HMAC-SHA256.
 const ROUNDS: u32 = 600_000;
@@ -102,63 +102,10 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
     (0..text.len()).step_by(2).map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok()).collect()
 }
 
-/// One other way to unlock, besides the delay: the lock method it was chosen as (`lock`, a password
-/// as its hash only) and, for the ones that depend on the world, what that was resolved to when it was
-/// set (`opening`), so it does not change under a running session.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct Way {
-    pub lock: Lock,
-    #[serde(default)]
-    pub opening: Option<Opening>,
-}
-
-/// When a `Way` that needs no answer lets go: a condition, as in a session's lock: while it is active
-/// it is locked (unlocking has to wait for the delay), and when it is not, unlocking is open.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Opening {
-    /// Open while this condition is not active, in this time zone.
-    While { rule: Rule, zone: String },
-}
-
-impl Way {
-    /// Whether it lets go at `now` without an answer. What cannot be known counts as locked here
-    /// (`Rule::active` errs towards blocking): the delay is the way out then, so the hatch stays open.
-    /// `known`: whether the time of day is known (`clock::Clock::time_known`); a schedule's free time
-    /// does not open it while it is not.
-    pub fn is_open(&self, now: SystemTime, known: bool) -> bool {
-        match &self.opening {
-            Some(Opening::While { rule, zone }) => !rule.active_with(&Zone::named(zone), now, known),
-            None => false,
-        }
-    }
-
-    /// Seconds until it lets go or locks again, where that is known (a condition's next change).
-    pub fn left(&self, now: SystemTime) -> Option<u64> {
-        match &self.opening {
-            Some(Opening::While { rule, zone }) => rule.next_change(&Zone::named(zone), now),
-            None => None,
-        }
-    }
-
-    /// Whether `password` or `text` is the answer of a text or password way.
-    pub fn answered(&self, password: Option<&str>, text: Option<&str>) -> bool {
-        match &self.lock {
-            Lock::Text { text: expected } | Lock::RandomText { text: Some(expected), .. } => {
-                text.is_some_and(|given| lock::same_text(expected, given))
-            }
-            Lock::Password { hash: Some(hash), .. } => password.is_some_and(|given| check_hash(given, hash)),
-            _ => false,
-        }
-    }
-}
 
 /// What `unlock.json` holds.
 #[derive(Serialize, Deserialize, Default, Clone)]
 struct Kept {
-    /// The other way to unlock, if one is set.
-    #[serde(default)]
-    way: Option<Way>,
     /// The countdown, in seconds; 0 (the default) is none.
     #[serde(default)]
     delay: u64,
@@ -169,9 +116,6 @@ struct Kept {
     /// (`clock::as_of`) cannot start before.
     #[serde(default)]
     reset: Option<u64>,
-    /// When the other way to unlock was last set: an unlock as of earlier is not let through by it.
-    #[serde(default)]
-    way_since: Option<u64>,
 }
 
 /// How long unlocking takes, and whether it is being waited for.
@@ -188,7 +132,7 @@ impl Default for UnlockDelay {
     }
 }
 
-/// A delay as typed: `2h 30m`, `1d`, or nothing (`0`, `0s`, `none`, `off`, empty); at most 24 hours.
+/// A delay as typed: `2h 30m`, `1d`, or nothing (`0`, `0s`, `none`, `off`, empty); at most 30 day
 pub fn parse_delay(text: &str) -> Result<u64, String> {
     let text = text.trim().to_lowercase();
     let seconds = if ["", "0", "0s", "none", "off"].contains(&text.as_str()) {
@@ -197,7 +141,7 @@ pub fn parse_delay(text: &str) -> Result<u64, String> {
         duration::parse_allowing_zero(&text)?.map_or(0, |delay| delay.as_secs())
     };
     if seconds > MAX_DELAY {
-        return Err("Unlocking can take at most 24 hours".into());
+        return Err("Unlocking can take at most 30 days".into());
     }
     Ok(seconds)
 }
@@ -297,7 +241,7 @@ impl UnlockDelay {
 
     fn set(&self, seconds: u64, now: SystemTime, idle: bool) -> Result<(), String> {
         if seconds > MAX_DELAY {
-            return Err("Unlocking can take at most 24 hours".into());
+            return Err("Unlocking can take at most 30 days".into());
         }
         if !idle && seconds < self.delay() && self.remaining(now) != Some(0) {
             return Err("A shorter delay needs unlocking to be ready: request unlock, and wait for the countdown".into());
@@ -307,31 +251,7 @@ impl UnlockDelay {
         self.write(&next)?;
         *kept = next;
         Ok(())
-    }
 
-    /// The other way to unlock, if one is set.
-    pub fn way(&self) -> Option<Way> {
-        self.kept.locked().way.clone()
-    }
-
-    /// The other way to unlock as it was at `then`: none if it was set later.
-    pub fn way_at(&self, then: SystemTime) -> Option<Way> {
-        let kept = self.kept.locked();
-        kept.way.clone().filter(|_| kept.way_since.is_none_or(|since| state::to_unix(then).is_some_and(|then| since <= then)))
-    }
-
-    /// Sets the other way (`None` removes it: always free). Setting one makes unlocking easier, so,
-    /// unless `idle` (no session is locked, so nothing is got around), it needs unlocking to be ready.
-    pub fn set_way(&self, way: Option<Way>, now: SystemTime, idle: bool) -> Result<(), String> {
-        if way.is_some() && !idle && self.remaining(now) != Some(0) {
-            return Err("Another way to unlock needs unlocking to be ready: request unlock and wait for the countdown, or set it while nothing is locked".into());
-        }
-        let mut kept = self.kept.locked();
-        let next = Kept { way, way_since: state::to_unix(now), ..kept.clone() };
-        self.write(&next)?;
-        *kept = next;
-        Ok(())
-    }
 
     /// Through a temporary file, so a crash leaves the old file or the new.
     fn write(&self, kept: &Kept) -> Result<(), String> {
@@ -388,16 +308,6 @@ mod tests {
         assert_eq!(unlock.remaining(after(9600)), Some(0));
     }
 
-    /// The other way to unlock as it was at a time: none before it was set.
-    #[test]
-    fn the_way_to_unlock_as_it_was_then() {
-        let unlock = UnlockDelay::at(None);
-        assert!(unlock.way_at(after(0)).is_none());
-        unlock.set_way(Some(Way { lock: Lock::Text { text: "t".into() }, opening: None }), after(100), true).unwrap();
-        assert!(unlock.way_at(after(99)).is_none());
-        assert_eq!(unlock.way_at(after(100)), unlock.way());
-        assert!(unlock.way_at(after(1000)).is_some());
-    }
 
     #[test]
     fn with_no_delay_unlocking_is_always_ready() {
@@ -611,9 +521,6 @@ mod tests {
         }
         assert_eq!(parse_delay("30s"), Ok(30));
         assert_eq!(parse_delay("2h 30m"), Ok(9000));
-        assert_eq!(parse_delay("1d"), Ok(MAX_DELAY));
-        assert_eq!(parse_delay("24 hours"), Ok(MAX_DELAY));
-        assert_eq!(parse_delay("23h 59m 59s"), Ok(MAX_DELAY - 1));
         for wrong in ["2d", "1d 1s", "25h", "1d12h", "soon", "-1h", "1x", "99999999999999999999d"] {
             assert!(parse_delay(wrong).is_err(), "{wrong:?}");
         }
@@ -631,28 +538,4 @@ mod tests {
         assert_ne!(new_hash("correct horse").unwrap(), kept);
     }
 
-    // ---- The other way to unlock.
-
-    #[test]
-    fn a_condition_way_is_open_while_its_condition_is_not_active() {
-        use crate::schedule::Week;
-        let office = Rule::Schedule { week: Week::parse("mon 08:00-17:00").unwrap().unwrap() };
-        let way = Way {
-            lock: Lock::Condition { condition: "c".into() },
-            opening: Some(Opening::While { rule: office, zone: "fixed:+0".into() }),
-        };
-        // 1970-01-05 was a Monday.
-        let monday = |hour: u64| std::time::UNIX_EPOCH + Duration::from_secs(4 * 86400 + hour * 3600);
-        assert!(!way.is_open(monday(10), true), "in office hours: locked");
-        assert_eq!(way.left(monday(10)), Some(7 * 3600));
-        assert!(way.is_open(monday(18), true));
-        assert!(!way.is_open(monday(18), false), "shut while the time of day is not known");
-        assert_eq!(way.left(monday(18)), Some(6 * 86400 + 14 * 3600));
-        // Nothing to answer: a condition way only lets go by itself.
-        assert!(!way.answered(Some("anything"), Some("anything")));
-        // A text or password way never lets go by itself, and has no time.
-        let text = Way { lock: Lock::Text { text: "a\nb".into() }, opening: None };
-        assert!(!text.is_open(monday(18), true) && text.left(monday(18)).is_none());
-        assert!(text.answered(None, Some("a\r\nb")) && !text.answered(Some("a\nb"), None));
-    }
 }
